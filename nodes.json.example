@@ -1,0 +1,18 @@
+[
+  {
+    "id": "00000000-0000-0000-0000-000000000001",
+    "base_url": "https://api.deepseek.com/anthropic",
+    "api_key": "sk-your-deepseek-key",
+    "weight": 3,
+    "enabled": true,
+    "default_model": null
+  },
+  {
+    "id": "00000000-0000-0000-0000-000000000002",
+    "base_url": "https://api.openai.com",
+    "api_key": "sk-your-openai-key",
+    "weight": 2,
+    "enabled": true,
+    "default_model": null
+  }
+]
