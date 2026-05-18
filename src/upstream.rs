@@ -2,6 +2,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -89,12 +90,23 @@ pub struct NodeStats {
     last_success_count: u64,
 }
 
+#[derive(Debug, Clone)]
+pub struct NodeAffinity {
+    pub node_id: String,
+    pub last_used: Instant,
+}
+
+/// TTL for session affinity cache entries.
+const AFFINITY_TTL: Duration = Duration::from_secs(300);
+
 pub struct UpstreamManager {
     nodes: RwLock<Vec<LlmNode>>,
     stats: RwLock<HashMap<String, NodeStats>>,
     agent_node_id: RwLock<Option<String>>,
     round_robin_counter: RwLock<usize>,
     config_path: String,
+    /// affinity_key -> (node_id, last_used)
+    affinity: RwLock<HashMap<String, NodeAffinity>>,
 }
 
 impl UpstreamManager {
@@ -105,6 +117,7 @@ impl UpstreamManager {
             agent_node_id: RwLock::new(None),
             round_robin_counter: RwLock::new(0),
             config_path: config_path.to_string(),
+            affinity: RwLock::new(HashMap::new()),
         });
 
         if let Err(e) = manager.load_from_file().await {
@@ -114,13 +127,24 @@ impl UpstreamManager {
         // Start background auto-tuning task
         let tuner = manager.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+            let mut interval = tokio::time::interval(Duration::from_secs(15));
             loop {
                 interval.tick().await;
                 tuner.auto_tune().await;
             }
         });
         tracing::info!("auto-tune background task started (interval=15s)");
+
+        // Start background affinity cache cleanup
+        let cleaner = manager.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                cleaner.clean_affinity_cache().await;
+            }
+        });
+        tracing::info!("affinity cache cleanup task started (interval=60s)");
 
         manager
     }
@@ -300,17 +324,70 @@ impl UpstreamManager {
     /// Select a healthy upstream node using weighted round-robin with
     /// least-active-requests tie-breaking.
     pub async fn select_node(&self) -> Option<LlmNode> {
-        self.select_node_internal(&[]).await
+        self.select_node_internal(None, &[]).await
     }
 
     /// Select a node excluding the given node IDs (for retry logic).
     pub async fn select_node_excluding(&self, exclude: &[String]) -> Option<LlmNode> {
-        self.select_node_internal(exclude).await
+        self.select_node_internal(None, exclude).await
     }
 
-    async fn select_node_internal(&self, exclude: &[String]) -> Option<LlmNode> {
+    /// Select a node with session affinity. If `affinity_key` is provided and its
+    /// cached node is healthy, return that node; otherwise fall back to normal
+    /// selection and record the new binding.
+    pub async fn select_node_with_affinity(
+        &self,
+        affinity_key: Option<&str>,
+        exclude: &[String],
+    ) -> Option<LlmNode> {
+        let result = self.select_node_internal(affinity_key, exclude).await;
+
+        if let (Some(key), Some(node)) = (affinity_key, &result) {
+            let mut affinity = self.affinity.write().await;
+            affinity.insert(
+                key.to_string(),
+                NodeAffinity {
+                    node_id: node.id.clone(),
+                    last_used: Instant::now(),
+                },
+            );
+        }
+
+        result
+    }
+
+    async fn select_node_internal(
+        &self,
+        affinity_key: Option<&str>,
+        exclude: &[String],
+    ) -> Option<LlmNode> {
         let nodes = self.nodes.read().await;
         let stats = self.stats.read().await;
+
+        // If affinity key is provided, try to stick to the cached node first
+        if let Some(key) = affinity_key {
+            let affinity = self.affinity.read().await;
+            if let Some(entry) = affinity.get(key) {
+                if entry.last_used.elapsed() < AFFINITY_TTL {
+                    let cached_node = nodes.iter().find(|n| n.id == entry.node_id);
+                    if let Some(node) = cached_node {
+                        if node.enabled
+                            && !exclude.contains(&node.id)
+                            && stats
+                                .get(&node.id)
+                                .map_or(true, |s| s.consecutive_failures < MAX_CONSECUTIVE_FAILURES)
+                        {
+                            tracing::info!(
+                                "affinity hit: key={} -> node={} (cached)",
+                                key,
+                                &node.id[..8]
+                            );
+                            return Some(node.clone());
+                        }
+                    }
+                }
+            }
+        }
 
         // Skip nodes with too many consecutive failures (cooldown)
         const MAX_CONSECUTIVE_FAILURES: u64 = 3;
@@ -387,7 +464,35 @@ impl UpstreamManager {
             }
         }
 
+        if let Some(key) = affinity_key {
+            tracing::info!(
+                "affinity miss: key={} -> node={} (new binding)",
+                key,
+                &best.id[..8]
+            );
+        }
+
         Some(best.clone())
+    }
+
+    /// Remove expired entries from the affinity cache.
+    pub async fn clean_affinity_cache(&self) {
+        let mut affinity = self.affinity.write().await;
+        let before = affinity.len();
+        affinity.retain(|_k, v| v.last_used.elapsed() < AFFINITY_TTL);
+        let after = affinity.len();
+        if before != after {
+            tracing::info!(
+                "affinity cache cleaned: {} -> {} entries",
+                before,
+                after
+            );
+        }
+    }
+
+    /// Get current affinity cache size (for stats/debug).
+    pub async fn affinity_cache_size(&self) -> usize {
+        self.affinity.read().await.len()
     }
 
     pub async fn record_start(&self, node_id: &str) {

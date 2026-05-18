@@ -21,6 +21,7 @@ pub struct RequestContext {
     pub default_model: Option<String>,
     pub request_body: Option<Vec<u8>>,
     pub attempted_nodes: Vec<String>,
+    pub affinity_key: Option<String>,
 }
 
 #[async_trait]
@@ -34,13 +35,20 @@ impl ProxyHttp for LlmProxy {
             default_model: None,
             attempted_nodes: Vec::new(),
             request_body: None,
+            affinity_key: None,
         }
     }
 
-    async fn request_filter(&self, session: &mut Session, _ctx: &mut Self::CTX) -> Result<bool> {
+    async fn request_filter(&self, session: &mut Session, ctx: &mut Self::CTX) -> Result<bool> {
         let path = session.req_header().uri.path();
         let method = session.req_header().method.to_string();
         info!("request {} {}", method, path);
+
+        ctx.affinity_key = extract_affinity_key(session);
+        if let Some(ref key) = ctx.affinity_key {
+            info!("affinity key: {}", key);
+        }
+
         Ok(false)
     }
 
@@ -49,9 +57,10 @@ impl ProxyHttp for LlmProxy {
         _session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> Result<Box<HttpPeer>> {
+        let affinity_key = ctx.affinity_key.as_deref();
         let node = self
             .upstream_manager
-            .select_node_excluding(&ctx.attempted_nodes)
+            .select_node_with_affinity(affinity_key, &ctx.attempted_nodes)
             .await
             .ok_or_else(|| {
                 pingora_core::Error::explain(
@@ -267,4 +276,43 @@ fn replace_model_in_body(body: &[u8], new_model: &str) -> anyhow::Result<Vec<u8>
         );
     }
     Ok(serde_json::to_vec(&value)?)
+}
+
+/// Extract an affinity key from the request.
+/// Priority:
+/// 1. `X-Session-Id` header (if present and non-empty)
+/// 2. Hash of `Authorization` header (so same API key sticks to same node)
+/// 3. Client IP address (fallback for clients without auth headers)
+fn extract_affinity_key(session: &Session) -> Option<String> {
+    let headers = &session.req_header().headers;
+
+    // 1. Prefer explicit session id
+    if let Some(val) = headers.get("X-Session-Id") {
+        if let Ok(s) = val.to_str() {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(format!("session:{}", trimmed));
+            }
+        }
+    }
+
+    // 2. Fall back to Authorization header hash
+    if let Some(val) = headers.get("Authorization") {
+        if let Ok(s) = val.to_str() {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            s.hash(&mut hasher);
+            return Some(format!("auth:{}", hasher.finish()));
+        }
+    }
+
+    // 3. Fall back to client IP address
+    if let Some(addr) = session.client_addr() {
+        if let Some(inet) = addr.as_inet() {
+            return Some(format!("ip:{}", inet.ip()));
+        }
+    }
+
+    None
 }
